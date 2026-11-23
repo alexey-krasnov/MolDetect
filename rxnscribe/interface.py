@@ -18,6 +18,14 @@ from huggingface_hub import hf_hub_download
 import easyocr
 
 
+def _load_ckpt(path):
+    """torch.load with mmap: the optimizer/scheduler state in the file (2/3 of its size) is never paged into RAM."""
+    try:
+        return torch.load(path, map_location=torch.device('cpu'), mmap=True)
+    except Exception:  # legacy (non-zip) checkpoint: mmap unsupported
+        return torch.load(path, map_location=torch.device('cpu'))
+
+
 class RxnScribe:
 
     def __init__(self, model_path, device=None, molscribe_instance=None, molscribe_ckpt_path=None):
@@ -30,7 +38,7 @@ class RxnScribe:
         """
         args = self._get_args()
         args.format = 'reaction'
-        states = torch.load(model_path, map_location=torch.device('cpu'))
+        states = _load_ckpt(model_path)
         if device is None:
             device = torch.device('cpu')
         self.device = device
@@ -198,7 +206,7 @@ class MolDetect:
         args = self._get_args()
         if not coref: args.format = 'bbox'
         else: args.format = 'coref'
-        states = torch.load(model_path, map_location = torch.device('cpu'))
+        states = _load_ckpt(model_path)
         if device is None:
             device = torch.device('cpu')
         self.device = device 
