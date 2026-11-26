@@ -31,6 +31,7 @@ Usage:
 `ocr` is an easyocr.Reader, or a callable(np.ndarray RGB) -> [(x1, y1, x2, y2, text), ...].
 """
 import hashlib
+import os
 import re
 import threading
 import time
@@ -43,7 +44,7 @@ MOL, IDT = 1, 3
 # Version of the label logic in this file (OCR fallback, label grammar, clean-up). Recorded in OmniChem's export
 # (`pipeline.label_detection.label_fallback`). Raise it whenever the behaviour of this file changes. It is independent of the
 # RxnScribe package version on purpose: that one is part of OmniChem's results-cache key of reaction rows.
-LABEL_FALLBACK_VERSION = "0.0.1"
+LABEL_FALLBACK_VERSION = "0.0.2"      # 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
 
 # 030, 2a, 5-b, EC0575, CPD-12, "Compound 5"
 LABEL_RE = re.compile(r'^(?:(?:compound|cpd\.?|example|ex\.?)\s*)?'
@@ -151,6 +152,81 @@ def is_junk(text):
     return not t or bool(ATOM_RE.match(t) and 'H' in t)
 
 
+# ---- reading a box that is already known ------------------------------------------------------------------------------------
+# EasyOCR's readtext() first FINDS the text (the CRAFT detector, the slow part) and then reads it. When the box is already known - a label box the
+# model found, a label we re-read - only the reader is needed: Reader.recognize(img, horizontal_list=[the whole crop]). Off by default;
+# LABEL_RECOGNIZE_ONLY=on (or set_recognize_known_boxes(True)) switches it on for the label-box text, the re-reads and the repairs.
+_MODES = {"on": {"labelbox", "reread", "repair"}, "reread": {"reread", "repair"}, "labelbox": {"labelbox"}}
+RECOGNIZE_KNOWN_BOXES = set()      # which reads skip the detector: any of 'labelbox' (text of the model's label boxes), 'reread', 'repair'
+KNOWN_BOX_MARGIN = 10          # white pixels around a known box (the whole-crop and strip passes use 40-60: they need room for the detector)
+
+
+def set_recognize_known_boxes(mode):
+    """mode: 'off' | False | 'on' | True (label boxes + re-reads + repairs) | 'reread' (re-reads + repairs only) | 'labelbox' (label-box text only)."""
+    global RECOGNIZE_KNOWN_BOXES
+    mode = 'on' if mode is True else ('off' if mode in (False, None) else str(mode).strip().lower())
+    mode = 'on' if mode in ('1', 'true', 'yes') else mode
+    if mode not in _MODES and mode not in ('off', '0', 'false', 'no', ''):
+        raise ValueError(f"LABEL_RECOGNIZE_ONLY={mode!r}: expected off, on, reread or labelbox")
+    RECOGNIZE_KNOWN_BOXES = set(_MODES.get(mode, ()))
+
+
+set_recognize_known_boxes(os.getenv("LABEL_RECOGNIZE_ONLY", "off"))
+
+
+def known_boxes_enabled(ocr, kind='labelbox'):
+    return kind in RECOGNIZE_KNOWN_BOXES and hasattr(ocr, 'recognize')
+
+
+def read_known_box(ocr, arr, min_conf=0.0, kind='crop', margin=KNOWN_BOX_MARGIN):
+    """
+    The text of an image that IS one text box (no detector). arr: HxWx3 (or HxW) uint8. -> [(0, 0, W, H, text)] in the pixels of `arr`
+    (the text found, or [] when below min_conf / empty).
+    """
+    arr = np.asarray(arr)
+    if margin:
+        pad = ((margin, margin), (margin, margin)) + ((0, 0),) * (arr.ndim - 2)
+        arr = np.pad(arr, pad, constant_values=255)
+    h, w = arr.shape[:2]
+    t0 = time.perf_counter()
+    try:
+        out = ocr.recognize(arr, horizontal_list=[[0, w, 0, h]], free_list=[])
+    finally:
+        _count(kind, time.perf_counter() - t0)
+    return [(0, 0, w - 2 * margin, h - 2 * margin, text) for _, text, conf in out if conf >= min_conf and text.strip()]
+
+
+# ---- cheaper whole-crop OCR and strips (Phase 2) -----------------------------------------------------------
+# PAGE_CANVAS: EasyOCR's detector works on the image enlarged/shrunk so that its longest side is at most `canvas_size` (default 2560); the
+#   cost grows with the pixels. LABEL_PAGE_CANVAS=1600 caps the whole-crop pass at 1600 px. Strips and re-reads are not affected.
+# STRIP_SCALE: the strips under unlabelled molecules are enlarged before OCR (small captions). Default 2x: half the strip detector time of the
+#   old 3x (4/9 of the pixels) and the same F1 on the 115 ground-truth images (0.948 vs 0.947); LABEL_STRIP_SCALE=3 restores the old setting. (Stacking all strips of a crop into one detector call was tried: slower, since the
+#   detector's cost follows the pixels, not the number of calls, and the padding adds pixels.)
+PAGE_CANVAS = None
+STRIP_SCALE = 2
+
+
+def set_page_canvas(size):
+    """None / 0 / 'off' -> EasyOCR's default; an int (e.g. 1600) -> cap of the whole-crop pass."""
+    global PAGE_CANVAS
+    size = None if size in (None, '', 0, '0') or str(size).strip().lower() in ('off', 'none') else int(size)
+    if size is not None and size < 320:
+        raise ValueError(f"LABEL_PAGE_CANVAS={size}: too small (use e.g. 1280-2560, or off)")
+    PAGE_CANVAS = size
+
+
+def set_strip_scale(scale):
+    global STRIP_SCALE
+    scale = int(scale or 2)
+    if scale not in (2, 3):
+        raise ValueError(f"LABEL_STRIP_SCALE={scale}: expected 2 or 3")
+    STRIP_SCALE = scale
+
+
+set_page_canvas(os.getenv("LABEL_PAGE_CANVAS", "off"))
+set_strip_scale(os.getenv("LABEL_STRIP_SCALE", "2"))
+
+
 # ---- timing of the OCR calls, per kind (page | strip | reread | repair | crop), for the current thread -------------------------------
 _stats = threading.local()
 
@@ -196,17 +272,27 @@ class CachedOCR:
         self._cache[key] = out = self._ocr.readtext(arr, *args, **kwargs)
         return out
 
-    def __getattr__(self, name):                       # anything else (device, recognize, ...) goes to the reader
+    def recognize(self, arr, *args, **kwargs):
+        a = np.ascontiguousarray(arr)
+        key = ('recognize', hashlib.blake2b(a.tobytes(), digest_size=16).digest(), a.shape, str(a.dtype), repr(args), repr(sorted(kwargs.items())))
+        if key in self._cache:
+            self.hits += 1
+            return self._cache[key]
+        self.misses += 1
+        self._cache[key] = out = self._ocr.recognize(arr, *args, **kwargs)
+        return out
+
+    def __getattr__(self, name):                       # anything else (device, ...) goes to the reader
         return getattr(self._ocr, name)
 
 
-def _read(ocr, arr, min_conf, kind='crop'):
-    """-> [(x1, y1, x2, y2, text)] in the pixel coordinates of `arr`."""
+def _read(ocr, arr, min_conf, kind='crop', **readtext_kwargs):
+    """-> [(x1, y1, x2, y2, text)] in the pixel coordinates of `arr`. readtext_kwargs: extra easyocr.readtext arguments (canvas_size)."""
     t0 = time.perf_counter()
     try:
         if hasattr(ocr, 'readtext'):                   # easyocr.Reader
             words = []
-            for poly, text, conf in ocr.readtext(arr, detail=1, paragraph=False):
+            for poly, text, conf in ocr.readtext(arr, detail=1, paragraph=False, **readtext_kwargs):
                 if conf < min_conf:
                     continue
                 xs, ys = [p[0] for p in poly], [p[1] for p in poly]
@@ -222,17 +308,21 @@ def _page_words(ocr, rgb, min_conf=0.2, margin=40):
     A white margin is added first: captions touching the scan edge are otherwise missed."""
     padded = np.pad(rgb, ((margin, margin), (margin, margin), (0, 0)), constant_values=255)
     return [(x1 - margin, y1 - margin, x2 - margin, y2 - margin, t)
-            for x1, y1, x2, y2, t in _read(ocr, padded, min_conf, 'page')]
+            for x1, y1, x2, y2, t in _read(ocr, padded, min_conf, 'page', **({'canvas_size': PAGE_CANVAS} if PAGE_CANVAS else {}))]
 
 
-def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop'):
-    """OCR of an upscaled crop of `box` (x1, y1, x2, y2 in px); words in original-image pixels."""
+def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop', known=False):
+    """OCR of an upscaled crop of `box` (x1, y1, x2, y2 in px); words in original-image pixels.
+    known=True: `box` is already a text box (a label being re-read), so with LABEL_RECOGNIZE_ONLY the detector is skipped: the crop is read as
+    one line, the word box is the crop itself."""
     from PIL import Image
     H, W = rgb.shape[:2]
     x1, y1, x2, y2 = (int(round(v)) for v in (max(box[0], 0), max(box[1], 0), min(box[2], W), min(box[3], H)))
     if x2 - x1 < 4 or y2 - y1 < 4:
         return []
     crop = Image.fromarray(rgb[y1:y2, x1:x2]).resize(((x2 - x1) * scale, (y2 - y1) * scale), Image.LANCZOS)
+    if known and known_boxes_enabled(ocr, kind):
+        return [(x1, y1, x2, y2, t) for _, _, _, _, t in read_known_box(ocr, np.asarray(crop), min_conf, kind)]
     arr = np.pad(np.asarray(crop), ((margin, margin), (margin, margin), (0, 0)), constant_values=255)
     return [(x1 + (a - margin) / scale, y1 + (b - margin) / scale, x1 + (c - margin) / scale, y1 + (d - margin) / scale, t)
             for a, b, c, d, t in _read(ocr, arr, min_conf, kind)]
@@ -245,7 +335,7 @@ def _repair_truncated(ocr, rgb, text, box):
     w, h = x2 - x1, y2 - y1
     for pad, scale in ((0.0, 3), (0.0, 2), (0.15, 3)):
         for _, _, _, _, t in _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h),
-                                         scale=scale, min_conf=0.3, kind='repair'):
+                                         scale=scale, min_conf=0.3, kind='repair', known=True):
             t = normalize(t)
             if len(t) > len(text) and t.startswith(text) and is_label(t):
                 return t
@@ -317,7 +407,7 @@ def _reread(ocr, rgb, box, letter_page=False):
     reads = []
     for pad, scale in ((0.0, 3), (0.15, 3), (0.3, 2)):
         words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h),
-                            scale=scale, min_conf=0.2, kind='reread')
+                            scale=scale, min_conf=0.2, kind='reread', known=True)
         reads += [fix_text(normalize(wd[4]), letter_page) for wd in words]
         reads.append(fix_text(normalize(_line_text(words)), letter_page))
     reads = [r for r in dict.fromkeys(reads) if r]
@@ -670,11 +760,14 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
     todo = assign(todo, below)
 
     # 3. small captions are missed by page-wide OCR: re-read a 3x upscaled strip under each remaining molecule
+    strips = []
     for i in todo:
         mx1, my1, mx2, my2 = mols[i]
         mw, mh = max(mx2 - mx1, 1), max(my2 - my1, 1)
-        strip = (mx1 - x_margin * mw, my2 - 0.12 * mh, mx2 + x_margin * mw, my2 + 0.3 * mh)
-        for x1, y1, x2, y2, t in _crop_words(ocr, rgb, strip, kind='strip'):
+        strips.append((mx1 - x_margin * mw, my2 - 0.12 * mh, mx2 + x_margin * mw, my2 + 0.3 * mh))
+    strip_words = [_crop_words(ocr, rgb, strip, scale=STRIP_SCALE, kind='strip') for strip in strips]
+    for words in strip_words:
+        for x1, y1, x2, y2, t in words:
             if not is_label(t) or inside_existing(x1, y1, x2, y2):
                 continue
             if dominant not in (None, '9') and signature(t) == '9':

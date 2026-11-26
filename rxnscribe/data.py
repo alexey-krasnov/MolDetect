@@ -513,9 +513,14 @@ def postprocess_coref_results(bboxes, image, molscribe = None, ocr = None, batch
             for i, pred in zip(bbox_indices, predictions):
                 bbox_objects[i].set_smiles(pred['smiles'], pred['molfile'], pred['atoms'], pred['bonds'])
     if ocr: 
+        from . import label_fallback
         for bbox in bbox_objects:
             if bbox.is_idt:
-                text = ocr.readtext(bbox.image(), detail = 0)
+                if label_fallback.known_boxes_enabled(ocr, 'labelbox'):
+                    # the label box is already known: read it without the text detector (LABEL_RECOGNIZE_ONLY)
+                    text = [w[4] for w in label_fallback.read_known_box(ocr, np.asarray(bbox.image()), kind='labelbox')]
+                else:
+                    text = ocr.readtext(bbox.image(), detail = 0)
                 bbox.set_text(text)
     
     return {'bboxes': [bbox.to_json() for bbox in bbox_objects], 'corefs': bboxes['corefs']}
