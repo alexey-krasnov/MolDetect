@@ -30,12 +30,20 @@ Usage:
 
 `ocr` is an easyocr.Reader, or a callable(np.ndarray RGB) -> [(x1, y1, x2, y2, text), ...].
 """
+import hashlib
 import re
+import threading
+import time
 from collections import Counter
 
 import numpy as np
 
 MOL, IDT = 1, 3
+
+# Version of the label logic in this file (OCR fallback, label grammar, clean-up). Recorded in OmniChem's export
+# (`pipeline.label_detection.label_fallback`). Raise it whenever the behaviour of this file changes. It is independent of the
+# RxnScribe package version on purpose: that one is part of OmniChem's results-cache key of reaction rows.
+LABEL_FALLBACK_VERSION = "0.0.1"
 
 # 030, 2a, 5-b, EC0575, CPD-12, "Compound 5"
 LABEL_RE = re.compile(r'^(?:(?:compound|cpd\.?|example|ex\.?)\s*)?'
@@ -143,17 +151,70 @@ def is_junk(text):
     return not t or bool(ATOM_RE.match(t) and 'H' in t)
 
 
-def _read(ocr, arr, min_conf):
+# ---- timing of the OCR calls, per kind (page | strip | reread | repair | crop), for the current thread -------------------------------
+_stats = threading.local()
+
+
+def ocr_stats_reset():
+    _stats.data = {}
+
+
+def ocr_stats():
+    """{kind: {'calls': n, 'seconds': s}} of the OCR calls made by this thread since ocr_stats_reset()."""
+    return {k: {'calls': v[0], 'seconds': round(v[1], 3)} for k, v in getattr(_stats, 'data', {}).items()}
+
+
+def _count(kind, seconds):
+    d = getattr(_stats, 'data', None)
+    if d is None:
+        d = _stats.data = {}
+    rec = d.setdefault(kind, [0, 0.0])
+    rec[0] += 1
+    rec[1] += seconds
+
+
+class CachedOCR:
+    """
+    Wraps an easyocr.Reader for ONE image: identical OCR calls (same pixels, same arguments) are answered from memory.
+    The label pass reads the same page / strip / label crop more than once when a crop is processed in several passes
+    (its segments, its single structure, a reaction). Same answers as without the cache, only faster. Not shared between threads.
+    """
+
+    def __init__(self, ocr):
+        self._ocr = ocr
+        self._cache = {}
+        self.hits = 0
+        self.misses = 0
+
+    def readtext(self, arr, *args, **kwargs):
+        a = np.ascontiguousarray(arr)
+        key = (hashlib.blake2b(a.tobytes(), digest_size=16).digest(), a.shape, str(a.dtype), args, tuple(sorted(kwargs.items())))
+        if key in self._cache:
+            self.hits += 1
+            return self._cache[key]
+        self.misses += 1
+        self._cache[key] = out = self._ocr.readtext(arr, *args, **kwargs)
+        return out
+
+    def __getattr__(self, name):                       # anything else (device, recognize, ...) goes to the reader
+        return getattr(self._ocr, name)
+
+
+def _read(ocr, arr, min_conf, kind='crop'):
     """-> [(x1, y1, x2, y2, text)] in the pixel coordinates of `arr`."""
-    if hasattr(ocr, 'readtext'):                       # easyocr.Reader
-        words = []
-        for poly, text, conf in ocr.readtext(arr, detail=1, paragraph=False):
-            if conf < min_conf:
-                continue
-            xs, ys = [p[0] for p in poly], [p[1] for p in poly]
-            words.append((min(xs), min(ys), max(xs), max(ys), text))
-        return words
-    return list(ocr(arr))
+    t0 = time.perf_counter()
+    try:
+        if hasattr(ocr, 'readtext'):                   # easyocr.Reader
+            words = []
+            for poly, text, conf in ocr.readtext(arr, detail=1, paragraph=False):
+                if conf < min_conf:
+                    continue
+                xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+                words.append((min(xs), min(ys), max(xs), max(ys), text))
+            return words
+        return list(ocr(arr))
+    finally:
+        _count(kind, time.perf_counter() - t0)
 
 
 def _page_words(ocr, rgb, min_conf=0.2, margin=40):
@@ -161,10 +222,10 @@ def _page_words(ocr, rgb, min_conf=0.2, margin=40):
     A white margin is added first: captions touching the scan edge are otherwise missed."""
     padded = np.pad(rgb, ((margin, margin), (margin, margin), (0, 0)), constant_values=255)
     return [(x1 - margin, y1 - margin, x2 - margin, y2 - margin, t)
-            for x1, y1, x2, y2, t in _read(ocr, padded, min_conf)]
+            for x1, y1, x2, y2, t in _read(ocr, padded, min_conf, 'page')]
 
 
-def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5):
+def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop'):
     """OCR of an upscaled crop of `box` (x1, y1, x2, y2 in px); words in original-image pixels."""
     from PIL import Image
     H, W = rgb.shape[:2]
@@ -174,7 +235,7 @@ def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5):
     crop = Image.fromarray(rgb[y1:y2, x1:x2]).resize(((x2 - x1) * scale, (y2 - y1) * scale), Image.LANCZOS)
     arr = np.pad(np.asarray(crop), ((margin, margin), (margin, margin), (0, 0)), constant_values=255)
     return [(x1 + (a - margin) / scale, y1 + (b - margin) / scale, x1 + (c - margin) / scale, y1 + (d - margin) / scale, t)
-            for a, b, c, d, t in _read(ocr, arr, min_conf)]
+            for a, b, c, d, t in _read(ocr, arr, min_conf, kind)]
 
 
 def _repair_truncated(ocr, rgb, text, box):
@@ -184,7 +245,7 @@ def _repair_truncated(ocr, rgb, text, box):
     w, h = x2 - x1, y2 - y1
     for pad, scale in ((0.0, 3), (0.0, 2), (0.15, 3)):
         for _, _, _, _, t in _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h),
-                                         scale=scale, min_conf=0.3):
+                                         scale=scale, min_conf=0.3, kind='repair'):
             t = normalize(t)
             if len(t) > len(text) and t.startswith(text) and is_label(t):
                 return t
@@ -256,7 +317,7 @@ def _reread(ocr, rgb, box, letter_page=False):
     reads = []
     for pad, scale in ((0.0, 3), (0.15, 3), (0.3, 2)):
         words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h),
-                            scale=scale, min_conf=0.2)
+                            scale=scale, min_conf=0.2, kind='reread')
         reads += [fix_text(normalize(wd[4]), letter_page) for wd in words]
         reads.append(fix_text(normalize(_line_text(words)), letter_page))
     reads = [r for r in dict.fromkeys(reads) if r]
@@ -439,16 +500,19 @@ def apply_page_dot_style(bboxes):
     return n
 
 
-def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, repair=True, unpaired=True, punctuation=True):
+def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, repair=True, unpaired=True, punctuation=True,
+                       extra_candidates=None):
     """
     predictions: output of MolDetect.predict_image(..., coref=True)
     image:       the same PIL image that was passed to the model
     unpaired:    also return labels in the page's dominant style that have no detected molecule
                  (as [Idt] boxes without a coref pair)
     punctuation: recover dots/hyphens the OCR dropped ('412' -> '4.12', 'E3.1' -> 'E-3.1')
+    extra_candidates: more label candidates [(text, (x1, y1, x2, y2) px, source)], matched like the OCR ones (see assign_labels)
     Returns a new predictions dict with wrong pairs removed and missing [Idt] boxes added.
     """
-    out = _add_missing_labels(predictions, image, ocr, max_below, x_margin, repair, unpaired)
+    out = _add_missing_labels(predictions, image, ocr, max_below, x_margin, repair, unpaired,
+                              extra_candidates=extra_candidates)
     if punctuation:
         rgb = np.asarray(image.convert('RGB'))
         H, W = rgb.shape[:2]
@@ -466,7 +530,8 @@ def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, re
     return out
 
 
-def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, repair=True, unpaired=True, punctuation=True):
+def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, repair=True, unpaired=True, punctuation=True,
+                        extra_candidates=None):
     """
     predictions: output of MolDetect.predict_image(..., coref=True)
     image:       the same PIL image that was passed to the model
@@ -498,6 +563,9 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
     labelled = {m for m, _ in corefs}
     todo = [i for i in mols if i not in labelled]
     if not todo:
+        for t, (x1, y1, x2, y2), source in extra_candidates or ():
+            bboxes.append({'category': '[Idt]', 'category_id': IDT, 'text': [t],
+                           'bbox': (float(x1) / W, float(y1) / H, float(x2) / W, float(y2) / H), 'score': -1, 'source': source})
         return {'bboxes': bboxes, 'corefs': corefs}
 
     def inside_existing(x1, y1, x2, y2):
@@ -548,10 +616,19 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
         cands += [c for c in weak if signature(c[0]) == dominant]
         if dominant != '9':                           # bare numbers are structure text on such pages
             cands = [c for c in cands if signature(c[0]) != '9']
+    # labels found by another pass (e.g. the model's own [Idt] boxes whose molecule is not among the boxes to label):
+    # matched like the OCR tokens, but keep their source
+    source_of = {}
+    for t, box, source in extra_candidates or ():
+        cand = (t, tuple(float(v) for v in box))
+        if not any(_iou(cand[1], b) > 0.5 for _, b in cands):
+            cands.append(cand)
+            source_of[cand] = source
     used_c = set()
 
     def attach(mol, cand, source='fallback'):
         t, (x1, y1, x2, y2) = cand
+        source = source_of.get(cand, source)
         bboxes.append({'category': '[Idt]', 'category_id': IDT, 'text': [t],
                        'bbox': (float(x1) / W, float(y1) / H, float(x2) / W, float(y2) / H),
                        'score': -1, 'source': source})
@@ -597,7 +674,7 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
         mx1, my1, mx2, my2 = mols[i]
         mw, mh = max(mx2 - mx1, 1), max(my2 - my1, 1)
         strip = (mx1 - x_margin * mw, my2 - 0.12 * mh, mx2 + x_margin * mw, my2 + 0.3 * mh)
-        for x1, y1, x2, y2, t in _crop_words(ocr, rgb, strip):
+        for x1, y1, x2, y2, t in _crop_words(ocr, rgb, strip, kind='strip'):
             if not is_label(t) or inside_existing(x1, y1, x2, y2):
                 continue
             if dominant not in (None, '9') and signature(t) == '9':
@@ -631,4 +708,100 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
                     and not inside_existing(*c[1]):
                 used_c.add(j)
                 attach(None, c, source='fallback-unpaired')
-    return {'bboxes': bboxes, 'corefs': corefs}
+    # label-like tokens that were not attached to any molecule: alternatives a user may want to see (assign_labels: `candidates`)
+    unused = [{'text': t, 'bbox': (float(x1) / W, float(y1) / H, float(x2) / W, float(y2) / H), 'source': source_of.get((t, (x1, y1, x2, y2)), 'fallback')}
+              for j_, (t, (x1, y1, x2, y2)) in enumerate(cands) if j_ not in used_c]
+    return {'bboxes': bboxes, 'corefs': corefs, 'unused_labels': unused}
+
+
+# ── labels of molecule boxes found by another tool ────────────────────────────────────────────────────────────────
+
+def _center_in(a, b):
+    cx, cy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
+    return b[0] <= cx <= b[2] and b[1] <= cy <= b[3]
+
+
+def _label_record(b, W, H):
+    text = ' '.join(b.get('text') or []).strip()
+    rec = {'text': text, 'bbox': [round(float(v), 4) for v in b['bbox']], 'source': b.get('source') or 'model'}
+    if b.get('punct_fixed'):
+        rec['punct_fixed'] = True
+    return rec
+
+
+def assign_labels(predictions, image, ocr, mol_boxes=None, max_candidate_gap=0.5, **kwargs):
+    """
+    The compound label of every molecule of an image.
+
+    predictions: MolDetect(coref=True).predict_image(image, coref=True, ocr=True) of the SAME image.
+    mol_boxes:   molecule boxes found by another tool (DECIMER segments, RxnScribe components), normalized (x1, y1, x2, y2);
+                 None -> the model's own [Mol] boxes.
+    Returns (molecules, all_labels):
+      molecules:  one dict per molecule box, in the order of mol_boxes (or of the model's [Mol] boxes):
+                  {'bbox': [...], 'label': {text, bbox, source[, punct_fixed]} or None, 'candidates': [label, ...]}
+                  `candidates` are the other labels that sit next to this molecule (closest to it, within
+                  max_candidate_gap x its size), best first.
+      all_labels: every label found on the image.
+    Model labels paired with one of the model's molecules keep that pairing when the molecule matches a box of mol_boxes
+    (centre inside, or IoU >= 0.3); all other labels are matched by geometry, like the OCR fallback.
+    """
+    W, H = image.size
+    rgb = np.asarray(image.convert('RGB'))
+    if mol_boxes is None:
+        out = add_missing_labels(predictions, image, ocr, **kwargs)
+    else:
+        bboxes = [dict(b) for b in predictions.get('bboxes') or []]
+        corefs = [list(c) for c in predictions.get('corefs') or []]
+        bboxes, corefs = clean_model_labels(bboxes, corefs, rgb, ocr, reread=kwargs.get('repair', True))
+        ext = [tuple(float(v) for v in box) for box in mol_boxes]
+        new = [{'category': '[Mol]', 'category_id': MOL, 'bbox': box} for box in ext]
+        new_corefs, extra, taken = [], [], set()
+        mol_of = {t: m for m, t in corefs}
+        for i, b in enumerate(bboxes):
+            if b['category_id'] != IDT or not (b.get('text') and ' '.join(b['text']).strip()):
+                continue
+            target = None
+            if i in mol_of:
+                mb = bboxes[mol_of[i]]['bbox']
+                scores = [(_iou(mb, e), k) for k, e in enumerate(ext) if _iou(mb, e) >= 0.3 or _center_in(mb, e) or _center_in(e, mb)]
+                if scores:
+                    target = max(scores)[1]
+            if target is not None and target not in taken:
+                taken.add(target)
+                new.append(dict(b))
+                new_corefs.append([target, len(new) - 1])
+            else:
+                x1, y1, x2, y2 = b['bbox']
+                extra.append((' '.join(b['text']).strip(), (x1 * W, y1 * H, x2 * W, y2 * H), b.get('source') or 'model'))
+        out = add_missing_labels({'bboxes': new, 'corefs': new_corefs}, image, ocr,
+                                 **{**kwargs, 'repair': False}, extra_candidates=extra)
+
+    boxes = out['bboxes']
+    mol_idx = [i for i, b in enumerate(boxes) if b['category_id'] == MOL]
+    labels = [i for i, b in enumerate(boxes) if b['category_id'] == IDT and ' '.join(b.get('text') or []).strip()]
+    paired = {}
+    for m, t in out['corefs']:
+        if t in labels:
+            paired.setdefault(m, []).append(t)
+    molecules = {m: {'bbox': [round(float(v), 4) for v in boxes[m]['bbox']], 'label': None, 'candidates': []} for m in mol_idx}
+    rank = lambda t: (-_quality(' '.join(boxes[t]['text']).strip()), t)
+    used = set()
+    for m, ts in paired.items():
+        if m not in molecules:
+            continue
+        ts = sorted(ts, key=rank)
+        molecules[m]['label'] = _label_record(boxes[ts[0]], W, H)
+        molecules[m]['candidates'] += [_label_record(boxes[t], W, H) for t in ts[1:]]
+        used.update(ts)
+    pool = [_label_record(boxes[t], W, H) for t in labels if t not in used]
+    pool += [{'text': c['text'], 'bbox': [round(float(v), 4) for v in c['bbox']], 'source': c['source']} for c in out.get('unused_labels') or ()]
+    for rec in pool:                                   # unassigned labels: a candidate of the molecule they sit next to
+        if not mol_idx:
+            break
+        lb = rec['bbox']
+        gap, m = min((_gap(lb, boxes[m]['bbox']), m) for m in mol_idx)
+        mb = boxes[m]['bbox']
+        if gap <= max_candidate_gap * max(mb[2] - mb[0], mb[3] - mb[1]):
+            molecules[m]['candidates'].append(rec)
+    found = [_label_record(boxes[t], W, H) for t in labels]
+    return [molecules[m] for m in mol_idx], found + [r for r in pool if r not in found]

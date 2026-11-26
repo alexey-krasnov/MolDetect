@@ -109,7 +109,7 @@ class RxnScribe:
         return model
 
     def get_ocr_model(self):
-        reader = easyocr.Reader(['en'], gpu=True)
+        reader = easyocr.Reader(["en"], gpu=str(self.device).startswith("cuda"))   # CPU-only machines: no CUDA warning, no GPU attempt
         return reader
 
     def predict_images(self, input_images: List, batch_size=16, molscribe=False, ocr=False):
@@ -278,7 +278,7 @@ class MolDetect:
         return model
 
     def get_ocr_model(self):
-        reader = easyocr.Reader(['en'], gpu =True)
+        reader = easyocr.Reader(["en"], gpu=str(self.device).startswith("cuda"))   # CPU-only machines: no CUDA warning, no GPU attempt
         return reader
     
     def predict_images(self, input_images: List, batch_size = 16, molscribe = False, coref = False, ocr = False, label_fallback = False):
@@ -305,6 +305,15 @@ class MolDetect:
                     bboxes = postprocess_bboxes(bboxes, image = batch_images[i], molscribe = self.molscribe if molscribe else None)
                 predictions.append(bboxes)
         return predictions
+
+    def read_label_texts(self, predictions, images, ocr=None):
+        """
+        The OCR step of predict_images(coref=True, ocr=True) on its own: fills the text of every [Idt] box of `predictions`
+        (made with ocr=False) from `images`. Lets a caller run the model forward under a lock and the OCR (the slow part) outside it.
+        `ocr`: an easyocr.Reader (default: the model's own), e.g. a label_fallback.CachedOCR around it.
+        """
+        ocr = ocr if ocr is not None else self.ocr_model
+        return [postprocess_coref_results(p, image=img, molscribe=None, ocr=ocr) for p, img in zip(predictions, images)]
 
     def predict_image(self, image, molscribe = False, coref = False, ocr = False, label_fallback = False):
         predictions = self.predict_images([image], molscribe = molscribe, coref = coref, ocr = ocr, label_fallback = label_fallback)
