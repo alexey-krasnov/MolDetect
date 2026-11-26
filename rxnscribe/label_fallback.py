@@ -44,10 +44,11 @@ MOL, IDT = 1, 3
 # Version of the label logic in this file (OCR fallback, label grammar, clean-up). Recorded in OmniChem's export
 # (`pipeline.label_detection.label_fallback`). Raise it whenever the behaviour of this file changes. It is independent of the
 # RxnScribe package version on purpose: that one is part of OmniChem's results-cache key of reaction rows.
-LABEL_FALLBACK_VERSION = "0.0.2"      # 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
+LABEL_FALLBACK_VERSION = "0.0.4"      # 0.0.4: Phase 2 rules (below); 0.0.3: Phase 1 label rules; 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
 
 # Rules added after 0.0.2 (label quality, "Phase 1"): (IA)/(III-1A)/4a-b labels, RO1-RO9 = R-groups, yields cut from labels ('6a-b 9 95-97%'),
-# empty label boxes dropped, numbered series repaired (CPS -> CP5). LABEL_PHASE1=off (or set_phase1(False)) restores the 0.0.2 behaviour,
+# empty label boxes dropped (a lone 'I' is first read with the recognizer alone), numbered series repaired (CPS -> CP5, never to a label already
+# on the image; one gap in the series is filled). LABEL_PHASE1=off (or set_phase1(False)) restores the 0.0.2 behaviour,
 # for A/B comparisons.
 PHASE1 = True
 
@@ -58,6 +59,28 @@ def set_phase1(on):
 
 
 set_phase1(os.getenv("LABEL_PHASE1", "on"))
+
+# Phase 2 (false positives on text pages, charts and fragment lists): a fallback label that is much smaller than the text of the page is a
+# subscript / atom index / axis tick, not a caption ('2', '72', '1S' next to a structure); a bare '0' is no label; a model 'label' that is an
+# English function word ('and', 'In') is prose; an [Idt] box of an image without any molecule box labels nothing.
+# LABEL_PHASE2=off restores 0.0.3.
+PHASE2 = True
+SMALL_LABEL_REL = 0.65         # label height / median height of the page words (>= 3 characters); Roman numerals are exempt
+_STOPWORDS = {'and', 'in', 'the', 'or', 'of', 'to', 'with', 'for', 'from', 'is', 'as', 'at', 'by', 'on', 'an', 'are', 'was', 'were', 'be', 'it'}
+
+
+# 'Ar12', 'K19', 'Q2', 'RK3': letters + a number found by the fallback are mostly substituent / atom text of a structure; trusted only when the
+# page has such a series of labels (CP1..CP18, BD1..BD12: the page style, see `dominant`).
+SHORT_ALNUM_RE = re.compile(r'^[A-Za-z]{1,3}\d{1,3}[a-z]?$')
+PANEL_RE = re.compile(r'^[A-Za-z]\)$')       # 'A)', 'B)': panel letters of a figure, never a compound label
+
+
+def set_phase2(on):
+    global PHASE2
+    PHASE2 = str(on).strip().lower() not in ('off', '0', 'false', 'no', '') if not isinstance(on, bool) else on
+
+
+set_phase2(os.getenv("LABEL_PHASE2", "on"))
 
 # 030, 2a, 5-b, EC0575, CPD-12, "Compound 5"
 LABEL_RE = re.compile(r'^(?:(?:compound|cpd\.?|example|ex\.?)\s*)?'
@@ -123,6 +146,8 @@ def normalize(text):
 
 
 def _is_core_label(t):
+    if PHASE2 and t == '0':
+        return False
     if ROMAN_RE.match(t):
         return len(t) >= 2 or t in ('I', 'V', 'X')
     if ATOM_RE.match(t) and (re.search(r'[H\d]', t)):
@@ -485,6 +510,45 @@ def _remove(bboxes, corefs, drop):
     return kept, [[remap[m], remap[t]] for m, t in corefs if m in remap and t in remap]
 
 
+def _plausible_glyph(t):
+    """A label read from a lone glyph: I, II, III, IV ... (also in parentheses / with a hyphen). A single V or X is more often a crossing of
+    bond lines than a label, so it is not accepted from a crop that the normal re-read could not read."""
+    inner = t.strip('()-')
+    return bool(re.fullmatch(r'I{1,4}', inner) or (len(inner) >= 2 and ROMAN_RE.match(inner)))
+
+
+def _read_roman_glyph(ocr, rgb, box):
+    """A lone thin glyph (I, II, (I), I-) the normal re-read cannot read: read the crop enlarged with the alphabet limited to I V X ( ) -.
+    Returns '' when nothing label-like comes out."""
+    if ocr is None or not hasattr(ocr, 'readtext'):
+        return ''
+    from PIL import Image
+    x1, y1, x2, y2 = box
+    w, h = x2 - x1, y2 - y1
+    H, W = rgb.shape[:2]
+    if hasattr(ocr, 'recognize'):             # the text detector does not find a single thin glyph: read the crop as one line
+        cx1, cy1, cx2, cy2 = (int(round(v)) for v in (max(x1 - 0.2 * w, 0), max(y1 - 0.2 * h, 0), min(x2 + 0.2 * w, W), min(y2 + 0.2 * h, H)))
+        if cx2 - cx1 >= 4 and cy2 - cy1 >= 4:
+            crop = np.asarray(Image.fromarray(rgb[cy1:cy2, cx1:cx2]).resize(((cx2 - cx1) * 3, (cy2 - cy1) * 3), Image.LANCZOS))
+            crop = np.pad(crop, ((20, 20), (20, 20), (0, 0)), constant_values=255)
+            ch, cw = crop.shape[:2]
+            t0 = time.perf_counter()
+            try:
+                out = ocr.recognize(crop, horizontal_list=[[0, cw, 0, ch]], free_list=[], allowlist='IVX()-')
+            finally:
+                _count('reread', time.perf_counter() - t0)
+            t = normalize(re.sub(r'\s+', '', ''.join(text for _, text, conf in out if conf >= 0.05)))
+            if t and is_label(t) and _plausible_glyph(t):
+                return t
+    for pad, scale in ((0.4, 4), (0.8, 3)):
+        words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h), scale=scale, min_conf=0.05,
+                            kind='reread', allowlist='IVX()-')
+        t = normalize(re.sub(r'\s+', '', _line_text(words)))
+        if t and is_label(t) and _plausible_glyph(t):
+            return t
+    return ''
+
+
 def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
     """
     Clean the model's own [Idt] boxes before the fallback runs:
@@ -503,6 +567,7 @@ def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
     letter_page = letters >= 2
 
     drop = set()
+    paired = {t_ for _, t_ in corefs}
     for i in idt:
         b = bboxes[i]
         t = strip_annotations(fix_text(normalize(text(b)), letter_page))
@@ -515,11 +580,23 @@ def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
         if t != text(b):
             b['text'] = [t]
         x1, y1, x2, y2 = px(b)
+        if not t and PHASE1 and i in paired and reread and ocr is not None:
+            g = _read_roman_glyph(ocr, rgb, px(b))            # the model paired this box with a molecule: probably a lone 'I'
+            if g:
+                t = g
+                b['text'] = [t]
+                b['source'] = 'reread'
         if not t and (PHASE1 or x2 - x1 < 4 or y2 - y1 < 4):
-            drop.add(i)                                       # nothing readable in the box, even re-read: not a label (commas, bond ends)
+            drop.add(i)                                       # nothing readable even re-read (a lone 'I' included): not a label (commas, bond ends)
         elif t and is_junk(t) and not (letter_page and SINGLE_LETTER_RE.match(t)):
             drop.add(i)
 
+    if PHASE2:
+        has_mol = any(b['category_id'] == MOL for b in bboxes)
+        for i in idt:
+            t = normalize(text(bboxes[i]))
+            if not has_mol or t.lower() in _STOPWORDS or PANEL_RE.match(t):        # prose word / a label box on an image without any molecule box
+                drop.add(i)
     mol_of = {t: m for m, t in corefs}
     keep = [i for i in idt if i not in drop]
     for a_i, a in enumerate(keep):
@@ -672,7 +749,10 @@ def fix_series(bboxes, rgb, ocr, min_members=SERIES_MIN):
         return 0
     members = [(i, t) for i, t in items if t.startswith(best) and len(t) > len(best)]
     seen = Counter(t for _, t in members)
-    changed = 0
+    # texts that are taken: every other label of the image. A repaired label must not equal one of them (two 'CP1' on one image mean one is wrong).
+    taken = Counter(_series_clean(' '.join(b['text'])) for b in bboxes if b['category_id'] == IDT and b.get('text'))
+    changed, unresolved, weak = 0, [], []
+    strong = {int(t[len(best):]) for _, t in members if t[len(best):].isdigit() and seen[t] == 1}
     for i, t in members:
         rest = t[len(best):]
         if rest.isdigit() and seen[t] == 1:
@@ -689,17 +769,33 @@ def fix_series(bboxes, rgb, ocr, min_members=SERIES_MIN):
                 words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h), scale=3, min_conf=0.1,
                                     kind='series', allowlist=''.join(sorted(set(best))) + '0123456789')
                 read = re.sub(r'\s+', '', _line_text(words))
-                if re.fullmatch(re.escape(best) + r'\d{1,4}', read) and (read != t or seen[t] == 1):
+                if re.fullmatch(re.escape(best) + r'\d{1,4}', read) and (read != t or seen[t] == 1) \
+                        and (taken[read] == 0 or read == t) and len(read) - len(best) >= len(rest):
                     new = read
                     break
         if new is None and not rest.isdigit():
             mapped = rest.translate(_DIGIT_LIKE)
-            if mapped.isdigit():
+            if mapped.isdigit() and taken[best + mapped] == 0 and len(mapped) >= len(rest):
                 new = best + mapped
+                weak.append(i)
         if new and new != bboxes[i]['text'][0]:
+            taken[_series_clean(bboxes[i]['text'][0])] -= 1
+            taken[new] += 1
             bboxes[i]['text'] = [new]
             bboxes[i]['series_fixed'] = True
             changed += 1
+        elif not new and (not rest.isdigit() or seen[t] > 1):
+            unresolved.append(i)
+    # one label is still unreadable and exactly one number of the series (1..highest) is missing: it is that number
+    # (a digit-mapped reading such as 'CPiz' -> CP12 is only a guess: it also counts as unresolved here)
+    nums = {int(x[len(best):]) for x in taken if taken[x] > 0 and re.fullmatch(re.escape(best) + r'\d{1,3}', x)} \
+        - {int(bboxes[i]['text'][0][len(best):]) for i in weak if bboxes[i]['text'][0][len(best):].isdigit()}
+    gaps = [n for n in range(min(nums, default=1), max(nums, default=0) + 1) if n not in nums]
+    todo = unresolved + weak
+    if len(todo) == 1 and len(gaps) == 1 and len(nums) >= 4 and (gaps[0] - min(nums)) >= 0:
+        bboxes[todo[0]]['text'] = [f'{best}{gaps[0]}']
+        bboxes[todo[0]]['series_fixed'] = True
+        changed += 1
     return changed
 
 
@@ -799,9 +895,19 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
                 return True
         return False
 
+    heights = [d - b for a, b, c, d, t in words if len(t) >= 3]
+    med_h = float(np.median(heights)) if PHASE2 and len(heights) >= 3 else None
+
+    def too_small(y1, y2, t):
+        """smaller than SMALL_LABEL_REL x the page text and not a Roman numeral: subscripts and atom indices, not a caption"""
+        if med_h is None or (y2 - y1) >= SMALL_LABEL_REL * med_h:
+            return False
+        core = normalize(t).strip('()-')
+        return not (len(core) >= 2 and ROMAN_RE.match(core))
+
     cands, weak = [], []
     for x1, y1, x2, y2, t in words:
-        if inside_existing(x1, y1, x2, y2) or inside_molecule(x1, y1, x2, y2) or in_text(x1, y1, x2, y2):
+        if inside_existing(x1, y1, x2, y2) or inside_molecule(x1, y1, x2, y2) or in_text(x1, y1, x2, y2) or too_small(y1, y2, t):
             continue
         if is_label(t):
             cands.append((fix_text(normalize(t)), (x1, y1, x2, y2)))
@@ -817,6 +923,16 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
     dominant, n_dom = sigs.most_common(1)[0] if sigs else (None, 0)
     if n_dom < 3 or n_dom < 0.5 * sum(sigs.values()):
         dominant = None
+    series_prefixes = Counter(m.group(1).upper() for b in bboxes if b['category_id'] == IDT and b.get('text')
+                              for m in [re.match(r'^([A-Za-z]{1,3})[.\s]?[0-9A-Za-z?|]{1,4}$', _series_clean(' '.join(b['text'])))] if m)
+
+    def trusted_alnum(t):
+        """'BD11' on a page whose model labels are BD1, BD2, BD9 ...: same prefix as at least two labels of the page"""
+        u = normalize(t).upper()                      # (also 'BDI1': the OCR turned a digit into a letter, the series repair fixes it later)
+        return signature(t) == dominant or any(n >= 2 and u.startswith(pre) for pre, n in series_prefixes.items())
+
+    if PHASE2:
+        cands = [c for c in cands if not SHORT_ALNUM_RE.match(normalize(c[0])) or trusted_alnum(c[0])]
     if dominant is not None:
         cands += [c for c in weak if signature(c[0]) == dominant]
         if dominant != '9':                           # bare numbers are structure text on such pages
@@ -883,7 +999,9 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
     strip_words = [_crop_words(ocr, rgb, strip, scale=STRIP_SCALE, kind='strip') for strip in strips]
     for words in strip_words:
         for x1, y1, x2, y2, t in words:
-            if not is_label(t) or inside_existing(x1, y1, x2, y2):
+            if not is_label(t) or inside_existing(x1, y1, x2, y2) or too_small(y1, y2, t):
+                continue
+            if PHASE2 and SHORT_ALNUM_RE.match(normalize(t)) and not trusted_alnum(t):
                 continue
             if dominant not in (None, '9') and signature(t) == '9':
                 continue
