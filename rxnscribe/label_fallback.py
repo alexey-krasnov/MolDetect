@@ -44,7 +44,7 @@ MOL, IDT = 1, 3
 # Version of the label logic in this file (OCR fallback, label grammar, clean-up). Recorded in OmniChem's export
 # (`pipeline.label_detection.label_fallback`). Raise it whenever the behaviour of this file changes. It is independent of the
 # RxnScribe package version on purpose: that one is part of OmniChem's results-cache key of reaction rows.
-LABEL_FALLBACK_VERSION = "0.0.4"      # 0.0.4: Phase 2 rules (below); 0.0.3: Phase 1 label rules; 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
+LABEL_FALLBACK_VERSION = "0.0.5"      # 0.0.5: drug names / codes under a molecule (below); 0.0.4: Phase 2 rules; 0.0.3: Phase 1 label rules; 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
 
 # Rules added after 0.0.2 (label quality, "Phase 1"): (IA)/(III-1A)/4a-b labels, RO1-RO9 = R-groups, yields cut from labels ('6a-b 9 95-97%'),
 # empty label boxes dropped (a lone 'I' is first read with the recognizer alone), numbered series repaired (CPS -> CP5, never to a label already
@@ -73,6 +73,30 @@ _STOPWORDS = {'and', 'in', 'the', 'or', 'of', 'to', 'with', 'for', 'from', 'is',
 # page has such a series of labels (CP1..CP18, BD1..BD12: the page style, see `dominant`).
 SHORT_ALNUM_RE = re.compile(r'^[A-Za-z]{1,3}\d{1,3}[a-z]?$')
 PANEL_RE = re.compile(r'^[A-Za-z]\)$')       # 'A)', 'B)': panel letters of a figure, never a compound label
+
+
+# Phase 3: drug names and codes as labels ('Takinib', 'Hesperadin', 'A-443654', 'Go 6983'). Never accepted as ordinary label text (a word is far too common);
+# accepted only for a molecule that still has no label, when the text is the only thing on its line, sits directly under the molecule and is
+# centred on it. LABEL_NAMES=off restores 0.0.4.
+NAMES = True
+NAME_WORD_RE = re.compile(r'^[A-Z][a-z]{3,19}$')                        # Takinib, Hesperadin, Staurosporine
+NAME_CODE_RE = re.compile(r'^[A-Z][A-Za-z]?[- ]?\d{3,7}[a-z]?$')        # A-443654, Go 6983, BI-2536
+NAME_STOPWORDS = {'scheme', 'figure', 'table', 'example', 'examples', 'formula', 'compound', 'compounds', 'structure', 'structures', 'general',
+                  'reaction', 'step', 'procedure', 'method', 'results', 'product', 'products', 'yield', 'solvent', 'reagent', 'reagents', 'conditions',
+                  'synthesis', 'preparation', 'embodiment', 'embodiments', 'wherein', 'where', 'comparative', 'intermediate', 'inhibitor', 'inhibitors',
+                  'formulation', 'treatment', 'control', 'vehicle', 'substrate', 'catalyst', 'ligand', 'target', 'protein', 'sequence', 'optional',
+                  'preferred', 'alternatively', 'such', 'these', 'those', 'which', 'when', 'then', 'thus', 'here', 'there', 'with', 'from', 'into'}
+NAME_CENTRE = 0.12             # |centre of the name - centre of the molecule| <= this x the molecule width
+NAME_DROP_ABOVE = 0.5          # the name may start this x its own height above the bottom edge of the molecule box (boxes overlap a little)
+NAME_MAX_BELOW = 0.35          # ... and at most this x the molecule height below it
+
+
+def set_names(on):
+    global NAMES
+    NAMES = str(on).strip().lower() not in ('off', '0', 'false', 'no', '') if not isinstance(on, bool) else on
+
+
+set_names(os.getenv("LABEL_NAMES", "on"))
 
 
 def set_phase2(on):
@@ -879,7 +903,7 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
         return any(a <= cx <= c and b <= cy <= d - lh for a, b, c, d in mols.values())
 
     # 2. label-like OCR tokens that are not inside a molecule or an existing [Idt]
-    words = _page_words(ocr, rgb)
+    words = page_words = _page_words(ocr, rgb)      # (`words` is reused as a loop variable below: the strips)
 
     def in_text(x1, y1, x2, y2):
         """part of a sentence or reagent line: '23' under 'general procedure', '(i)' before '[18F]Bu4N'"""
@@ -1009,6 +1033,39 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
                 continue                                  # already known from the page pass
             cands.append((normalize(t), (x1, y1, x2, y2)))
     todo = assign(todo, below)
+
+    # 3b. drug names and codes: the only text on its line, directly under a still unlabelled molecule and centred on it
+    if NAMES and todo:
+        def name_text(t):
+            t = ' '.join(t.split())
+            if t.lower() in NAME_STOPWORDS:
+                return None
+            return t if NAME_WORD_RE.match(t) or NAME_CODE_RE.match(t) else None
+
+        named = []
+        for i in todo:
+            mx1, my1, mx2, my2 = mols[i]
+            mw, mh, mcx = max(mx2 - mx1, 1), max(my2 - my1, 1), (mx1 + mx2) / 2
+            best = None
+            for x1, y1, x2, y2, t in page_words:
+                nt = name_text(t)
+                lh = max(y2 - y1, 1)
+                if nt is None or inside_existing(x1, y1, x2, y2) or inside_molecule(x1, y1, x2, y2):
+                    continue
+                if abs((x1 + x2) / 2 - mcx) > NAME_CENTRE * mw or not (my2 - NAME_DROP_ABOVE * lh <= y1 <= my2 + NAME_MAX_BELOW * mh):
+                    continue
+                alone = all(min(y2, d) - max(y1, b) < 0.4 * min(lh, max(d - b, 1)) or max(a - x2, x1 - c) > 3 * lh
+                            for a, b, c, d, u in page_words if (a, b, c, d) != (x1, y1, x2, y2))
+                # a caption that goes on below ('Proposed' / 'biomimetic intermediate'): the next line starts in lower case under it
+                goes_on = any(u[:1].islower() and y2 - 0.2 * lh <= b <= y2 + 1.5 * lh and min(x2, c) - max(x1, a) > 0.3 * (x2 - x1)
+                              for a, b, c, d, u in page_words if (a, b, c, d) != (x1, y1, x2, y2))
+                if alone and not goes_on and (best is None or y1 < best[1]):
+                    best = (nt, y1, (x1, y1, x2, y2))
+            if best:
+                named.append((i, best))
+        for i, (nt, _, box) in named:
+            attach(i, (nt, box), source='fallback-name')
+        todo = [i for i in todo if i not in {i_ for i_, _ in named}]
 
     # 4. last resort: a strong token (XXIX, (Ia)) right beside the molecule, e.g. in a corner of the page
     def beside(mol, box, t):
