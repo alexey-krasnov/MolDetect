@@ -53,6 +53,10 @@ LABEL_RE = re.compile(r'^(?:(?:compound|cpd\.?|example|ex\.?)\s*)?'
 PAREN_RE = re.compile(r'^\((?:[IVXLC]{1,6}|\d{1,3})[a-z]?\)$')
 # (c22), (C5), (X-25), (S-1), (AB-3a): letter prefix + number in parentheses (dense grids of structures)
 PAREN_ALNUM_RE = re.compile(r'^\([A-Za-z]{1,3}-?\d{1,3}[a-z]?\)$')
+# (IA), (IIIB), (IVA), (III-1A), (II-2): Roman numeral + capital letter and/or -number (formula families in patents)
+PAREN_ROMAN_RE = re.compile(r'^\(([IVX]{1,5})([A-H]?)(?:-(\d{1,3})([A-Za-z]?))?\)$')
+# 4a-b, 12a-c: a range of compounds under one structure
+RANGE_RE = re.compile(r'^\d{1,3}[a-z]-[a-z]$')
 # P-THDT-DBTH-FFTDZ, DMO-DPP-DB: hyphenated acronym names (polymers, building blocks)
 ACRONYM_RE = re.compile(r'^[A-Z]{1,6}(?:-[A-Z]{1,6}){1,5}$')
 # E-1.17, E-1.17', E-1.17"' : label + primes
@@ -63,8 +67,8 @@ STEREO_RE = re.compile(r'^[A-Za-z]{1,4}-\d{1,3}[a-z]{0,2}(?:-(?:\d{1,3}|[IVX]{1,
 ROMAN_RE = re.compile(r'^(?=[IVXLCDM])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$')
 # chemical annotation, not a label: CH3, NH2, HCl, H3C, OH ...
 ATOM_RE = re.compile(r'^(?:(?:Cl|Br|[CHNOSPFI])\d*)+$')
-# substituent placeholders inside structures: R, R1, R2, Ra, R35O ... (not compound labels)
-RGROUP_RE = re.compile(r'^R\d*[A-Za-z]?$')
+# substituent placeholders inside structures: R, R1, R2, Ra, R35O ... (not compound labels); R01-R10 read as RO1 (letter O)
+RGROUP_RE = re.compile(r'^R(?:\d*[A-Za-z]?|[Oo]\d{1,2})$')
 # radiolabels written next to atoms: 18F, 11C, 125I, 99mTc ...
 ISOTOPE_RE = re.compile(r'^(?:18F|11C|13C|14C|15N|17O|18O|2H|3H|32P|35S|123I|124I|125I|131I|64Cu|68Ga|89Zr|99mTc|177Lu)$')
 # formula fragments read from structures: C8H17 (OCR: CsH17, CgH17), 8H, 17H
@@ -116,7 +120,10 @@ def _is_core_label(t):
     if PAREN_RE.match(t):                         # (I), (Ia), (12): the Roman part must be a real numeral, not '(Cl)'
         inner = t[1:-1].rstrip('abcdefghijklmnopqrstuvwxyz')
         return inner.isdigit() or (bool(ROMAN_RE.match(inner)) and (len(inner) >= 2 or inner in 'IVX'))
-    return bool(LABEL_RE.match(t) or PAREN_ALNUM_RE.match(t) or STEREO_RE.match(t))
+    m = PAREN_ROMAN_RE.match(t)                   # (IA), (IIIB), (III-1A): a real Roman numeral + a letter or a number
+    if m and ROMAN_RE.match(m.group(1)) and (m.group(2) or m.group(3)):
+        return True
+    return bool(LABEL_RE.match(t) or PAREN_ALNUM_RE.match(t) or STEREO_RE.match(t) or RANGE_RE.match(t))
 
 
 def is_label(text):
@@ -136,7 +143,28 @@ def signature(text):
         return 'ROMAN'
     if t.startswith('(') and t.endswith(')') and ROMAN_RE.match(t[1:-1].rstrip('abcdefghijklmnopqrstuvwxyz') or '-'):
         return '(ROMAN)'
+    m = PAREN_ROMAN_RE.match(t)
+    if m and ROMAN_RE.match(m.group(1)):          # (IA), (IIIB) -> '(ROMANA)'; (III-1A) -> '(ROMAN-9A)'
+        return '(ROMAN' + ('A' if m.group(2) else '') + ('-9' if m.group(3) else '') + ('A' if m.group(4) else '') + ')'
     return re.sub(r'\d+', '9', t).upper()
+
+
+# yields / amounts / substituent notes the model reads together with the label: '6a-b 9 95-97%', '2, 50%', '7a R1: 3-Nitrobenzyl'
+_ANNOT_RE = re.compile(r'%|:')
+
+
+def strip_annotations(text):
+    """'6a-b 9 95-97%' -> '6a-b', '2, 50%' -> '2', '80% 3' -> '3', '7a RI: 3-Nitrobenzyl 7b R1: 4-Nitrophenyl' -> '7a'.
+    Only for texts with a yield (%) or a colon that are not a label as a whole; keeps the first label-like word. Else unchanged."""
+    t = text.strip()
+    if not t or not _ANNOT_RE.search(t) or is_label(t) or re.fullmatch(r'\(R\s*=.*\)', t):
+        return text
+    words = [w.strip(',;:') for w in re.split(r'[\s,;]+', t)]
+    words = [w for w in words if w and '%' not in w]
+    for w in words:
+        if is_label(w):
+            return w
+    return text
 
 
 def is_strong(text):
@@ -311,7 +339,7 @@ def _page_words(ocr, rgb, min_conf=0.2, margin=40):
             for x1, y1, x2, y2, t in _read(ocr, padded, min_conf, 'page', **({'canvas_size': PAGE_CANVAS} if PAGE_CANVAS else {}))]
 
 
-def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop', known=False):
+def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop', known=False, **readtext_kwargs):
     """OCR of an upscaled crop of `box` (x1, y1, x2, y2 in px); words in original-image pixels.
     known=True: `box` is already a text box (a label being re-read), so with LABEL_RECOGNIZE_ONLY the detector is skipped: the crop is read as
     one line, the word box is the crop itself."""
@@ -321,11 +349,11 @@ def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop', kn
     if x2 - x1 < 4 or y2 - y1 < 4:
         return []
     crop = Image.fromarray(rgb[y1:y2, x1:x2]).resize(((x2 - x1) * scale, (y2 - y1) * scale), Image.LANCZOS)
-    if known and known_boxes_enabled(ocr, kind):
+    if known and known_boxes_enabled(ocr, kind) and not readtext_kwargs:
         return [(x1, y1, x2, y2, t) for _, _, _, _, t in read_known_box(ocr, np.asarray(crop), min_conf, kind)]
     arr = np.pad(np.asarray(crop), ((margin, margin), (margin, margin), (0, 0)), constant_values=255)
     return [(x1 + (a - margin) / scale, y1 + (b - margin) / scale, x1 + (c - margin) / scale, y1 + (d - margin) / scale, t)
-            for a, b, c, d, t in _read(ocr, arr, min_conf, kind)]
+            for a, b, c, d, t in _read(ocr, arr, min_conf, kind, **readtext_kwargs)]
 
 
 def _repair_truncated(ocr, rgb, text, box):
@@ -463,7 +491,7 @@ def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
     drop = set()
     for i in idt:
         b = bboxes[i]
-        t = fix_text(normalize(text(b)), letter_page)
+        t = strip_annotations(fix_text(normalize(text(b)), letter_page))
         if reread and ocr is not None and _quality(t, letter_page) < 4:
             new = _reread(ocr, rgb, px(b), letter_page)
             lost = sum(t.count(c) - new.count(c) for c in '.-') > 0     # a re-read must not drop a dot or hyphen
@@ -472,9 +500,8 @@ def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
                 b['source'] = 'reread'
         if t != text(b):
             b['text'] = [t]
-        x1, y1, x2, y2 = px(b)
-        if not t and (x2 - x1 < 4 or y2 - y1 < 4):
-            drop.add(i)                                       # empty sliver at the image edge
+        if not t:
+            drop.add(i)                                       # nothing readable in the box, even re-read: not a label (commas, bond ends)
         elif t and is_junk(t) and not (letter_page and SINGLE_LETTER_RE.match(t)):
             drop.add(i)
 
@@ -590,8 +617,79 @@ def apply_page_dot_style(bboxes):
     return n
 
 
+# ---- numbered series on one image: CP1 .. CP18, BD1 .. BD12, HT1 .. HT18 --------------------------------------------------------------
+# OCR confuses the digits of such labels with letters ('CPS' = CP5, 'CPIO' = CP10, 'HT1o' = HT10, 'BDA' = BD4, 'CP?' = CP7). When at least
+# SERIES_MIN labels of an image share a capital-letter prefix, a member whose number is not all digits (or that repeats another member) is
+# re-read with only the prefix letters and digits allowed; if that fails, the confusable characters are mapped to digits.
+SERIES_MIN = 3
+_SERIES_TEXT_RE = re.compile(r'^([A-Z]{1,3})([0-9A-Za-z?|!]{1,4})$')
+_DIGIT_LIKE = str.maketrans({'I': '1', 'l': '1', 'i': '1', '|': '1', '!': '1', 'O': '0', 'o': '0', 'D': '0', 'Q': '0',
+                             'S': '5', 's': '5', 'Z': '2', 'z': '2', 'G': '6', 'A': '4', 'B': '8', '?': '7', 'T': '7', 'g': '9', 'q': '9'})
+
+
+def _series_clean(t):
+    """'C.P17' -> 'CP17', 'CP 2' -> 'CP2', 'BD.9' -> 'BD9' (separators inside a short letter+number label)."""
+    return re.sub(r'(?<=[A-Za-z])[.\s](?=[0-9A-Za-z?|])', '', t.strip())
+
+
+def fix_series(bboxes, rgb, ocr, min_members=SERIES_MIN):
+    """Repair the numbers of a series of labels on one image (see above). Returns the number of labels changed."""
+    H, W = rgb.shape[:2]
+    items = []
+    for i, b in enumerate(bboxes):
+        if b['category_id'] == IDT and b.get('text') and len(b['text']) == 1:
+            t = _series_clean(b['text'][0])
+            if _SERIES_TEXT_RE.match(t):
+                items.append((i, t))
+    if len(items) < min_members:
+        return 0
+    # the series prefix: the longest capital prefix shared by >= min_members labels whose rest looks like a number
+    best = None
+    for k in (3, 2, 1):
+        cnt = Counter(t[:k] for _, t in items if len(t) > k and t[:k].isalpha() and t[:k].isupper()
+                      and all(c.isdigit() or c in 'IlLi|!OoDQSsZzGAB?Tgq' for c in t[k:]))
+        if cnt:
+            p, n = cnt.most_common(1)[0]
+            if n >= min_members and any(re.fullmatch(re.escape(p) + r'\d+', t) for _, t in items):
+                best = p
+                break
+    if best is None:
+        return 0
+    members = [(i, t) for i, t in items if t.startswith(best) and len(t) > len(best)]
+    seen = Counter(t for _, t in members)
+    changed = 0
+    for i, t in members:
+        rest = t[len(best):]
+        if rest.isdigit() and seen[t] == 1:
+            if t != bboxes[i]['text'][0]:
+                bboxes[i]['text'] = [t]
+                changed += 1
+            continue
+        x1, y1, x2, y2 = bboxes[i]['bbox']
+        x1, y1, x2, y2 = x1 * W, y1 * H, x2 * W, y2 * H
+        w, h = x2 - x1, y2 - y1
+        new = None
+        if ocr is not None and hasattr(ocr, 'readtext'):
+            for pad in (0.1, 0.3):
+                words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h), scale=3, min_conf=0.1,
+                                    kind='series', allowlist=''.join(sorted(set(best))) + '0123456789')
+                read = re.sub(r'\s+', '', _line_text(words))
+                if re.fullmatch(re.escape(best) + r'\d{1,4}', read) and (read != t or seen[t] == 1):
+                    new = read
+                    break
+        if new is None and not rest.isdigit():
+            mapped = rest.translate(_DIGIT_LIKE)
+            if mapped.isdigit():
+                new = best + mapped
+        if new and new != bboxes[i]['text'][0]:
+            bboxes[i]['text'] = [new]
+            bboxes[i]['series_fixed'] = True
+            changed += 1
+    return changed
+
+
 def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, repair=True, unpaired=True, punctuation=True,
-                       extra_candidates=None):
+                       extra_candidates=None, series=True):
     """
     predictions: output of MolDetect.predict_image(..., coref=True)
     image:       the same PIL image that was passed to the model
@@ -617,6 +715,8 @@ def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, re
                     b['text'] = [new]
                     b['punct_fixed'] = True
         apply_page_dot_style(out['bboxes'])
+    if series:
+        fix_series(out['bboxes'], np.asarray(image.convert('RGB')), ocr)
     return out
 
 
@@ -819,6 +919,8 @@ def _label_record(b, W, H):
     rec = {'text': text, 'bbox': [round(float(v), 4) for v in b['bbox']], 'source': b.get('source') or 'model'}
     if b.get('punct_fixed'):
         rec['punct_fixed'] = True
+    if b.get('series_fixed'):
+        rec['series_fixed'] = True
     return rec
 
 
