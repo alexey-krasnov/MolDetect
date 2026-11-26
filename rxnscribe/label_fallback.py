@@ -46,6 +46,19 @@ MOL, IDT = 1, 3
 # RxnScribe package version on purpose: that one is part of OmniChem's results-cache key of reaction rows.
 LABEL_FALLBACK_VERSION = "0.0.2"      # 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
 
+# Rules added after 0.0.2 (label quality, "Phase 1"): (IA)/(III-1A)/4a-b labels, RO1-RO9 = R-groups, yields cut from labels ('6a-b 9 95-97%'),
+# empty label boxes dropped, numbered series repaired (CPS -> CP5). LABEL_PHASE1=off (or set_phase1(False)) restores the 0.0.2 behaviour,
+# for A/B comparisons.
+PHASE1 = True
+
+
+def set_phase1(on):
+    global PHASE1
+    PHASE1 = str(on).strip().lower() not in ('off', '0', 'false', 'no', '') if not isinstance(on, bool) else on
+
+
+set_phase1(os.getenv("LABEL_PHASE1", "on"))
+
 # 030, 2a, 5-b, EC0575, CPD-12, "Compound 5"
 LABEL_RE = re.compile(r'^(?:(?:compound|cpd\.?|example|ex\.?)\s*)?'
                       r'(?:[A-Za-z]{1,4}-?\d{1,5}(?:[-.]\d{1,3})*[A-Za-z]?|\d{1,5}[A-Za-z]?)(?:\(\w+\))?$', re.I)
@@ -69,6 +82,7 @@ ROMAN_RE = re.compile(r'^(?=[IVXLCDM])M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})
 ATOM_RE = re.compile(r'^(?:(?:Cl|Br|[CHNOSPFI])\d*)+$')
 # substituent placeholders inside structures: R, R1, R2, Ra, R35O ... (not compound labels); R01-R10 read as RO1 (letter O)
 RGROUP_RE = re.compile(r'^R(?:\d*[A-Za-z]?|[Oo]\d{1,2})$')
+_RGROUP_RE_0_0_2 = re.compile(r'^R\d*[A-Za-z]?$')
 # radiolabels written next to atoms: 18F, 11C, 125I, 99mTc ...
 ISOTOPE_RE = re.compile(r'^(?:18F|11C|13C|14C|15N|17O|18O|2H|3H|32P|35S|123I|124I|125I|131I|64Cu|68Ga|89Zr|99mTc|177Lu)$')
 # formula fragments read from structures: C8H17 (OCR: CsH17, CgH17), 8H, 17H
@@ -113,17 +127,17 @@ def _is_core_label(t):
         return len(t) >= 2 or t in ('I', 'V', 'X')
     if ATOM_RE.match(t) and (re.search(r'[H\d]', t)):
         return False
-    if RGROUP_RE.match(t) or ISOTOPE_RE.match(t) or FORMULA_RE.match(t):
+    if (RGROUP_RE if PHASE1 else _RGROUP_RE_0_0_2).match(t) or ISOTOPE_RE.match(t) or FORMULA_RE.match(t):
         return False
     if ACRONYM_RE.match(t):
         return len(t) >= 6 and not ATOM_RE.match(t.replace('-', ''))
     if PAREN_RE.match(t):                         # (I), (Ia), (12): the Roman part must be a real numeral, not '(Cl)'
         inner = t[1:-1].rstrip('abcdefghijklmnopqrstuvwxyz')
         return inner.isdigit() or (bool(ROMAN_RE.match(inner)) and (len(inner) >= 2 or inner in 'IVX'))
-    m = PAREN_ROMAN_RE.match(t)                   # (IA), (IIIB), (III-1A): a real Roman numeral + a letter or a number
+    m = PAREN_ROMAN_RE.match(t) if PHASE1 else None   # (IA), (IIIB), (III-1A): a real Roman numeral + a letter or a number
     if m and ROMAN_RE.match(m.group(1)) and (m.group(2) or m.group(3)):
         return True
-    return bool(LABEL_RE.match(t) or PAREN_ALNUM_RE.match(t) or STEREO_RE.match(t) or RANGE_RE.match(t))
+    return bool(LABEL_RE.match(t) or PAREN_ALNUM_RE.match(t) or STEREO_RE.match(t) or (PHASE1 and RANGE_RE.match(t)))
 
 
 def is_label(text):
@@ -143,7 +157,7 @@ def signature(text):
         return 'ROMAN'
     if t.startswith('(') and t.endswith(')') and ROMAN_RE.match(t[1:-1].rstrip('abcdefghijklmnopqrstuvwxyz') or '-'):
         return '(ROMAN)'
-    m = PAREN_ROMAN_RE.match(t)
+    m = PAREN_ROMAN_RE.match(t) if PHASE1 else None
     if m and ROMAN_RE.match(m.group(1)):          # (IA), (IIIB) -> '(ROMANA)'; (III-1A) -> '(ROMAN-9A)'
         return '(ROMAN' + ('A' if m.group(2) else '') + ('-9' if m.group(3) else '') + ('A' if m.group(4) else '') + ')'
     return re.sub(r'\d+', '9', t).upper()
@@ -157,7 +171,7 @@ def strip_annotations(text):
     """'6a-b 9 95-97%' -> '6a-b', '2, 50%' -> '2', '80% 3' -> '3', '7a RI: 3-Nitrobenzyl 7b R1: 4-Nitrophenyl' -> '7a'.
     Only for texts with a yield (%) or a colon that are not a label as a whole; keeps the first label-like word. Else unchanged."""
     t = text.strip()
-    if not t or not _ANNOT_RE.search(t) or is_label(t) or re.fullmatch(r'\(R\s*=.*\)', t):
+    if not PHASE1 or not t or not _ANNOT_RE.search(t) or is_label(t) or re.fullmatch(r'\(R\s*=.*\)', t):
         return text
     words = [w.strip(',;:') for w in re.split(r'[\s,;]+', t)]
     words = [w for w in words if w and '%' not in w]
@@ -500,7 +514,8 @@ def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
                 b['source'] = 'reread'
         if t != text(b):
             b['text'] = [t]
-        if not t:
+        x1, y1, x2, y2 = px(b)
+        if not t and (PHASE1 or x2 - x1 < 4 or y2 - y1 < 4):
             drop.add(i)                                       # nothing readable in the box, even re-read: not a label (commas, bond ends)
         elif t and is_junk(t) and not (letter_page and SINGLE_LETTER_RE.match(t)):
             drop.add(i)
@@ -715,7 +730,7 @@ def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, re
                     b['text'] = [new]
                     b['punct_fixed'] = True
         apply_page_dot_style(out['bboxes'])
-    if series:
+    if series and PHASE1:
         fix_series(out['bboxes'], np.asarray(image.convert('RGB')), ocr)
     return out
 
