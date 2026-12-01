@@ -116,6 +116,9 @@ class RxnScribe:
         """
         images: a list of PIL images. The reaction model runs in batches of `batch_size`; then the molecules of ALL images are read by
         MolScribe together, in batches of `molscribe_batch_size` (postprocess_reactions_batch: faster than one call per image, same SMILES).
+        molscribe_batch_size=0 (or None): one MolScribe call per image, with only that image's molecules (about 3), as before the batching.
+        Use it on a shared GPU: a full batch of molecules keeps more VRAM in PyTorch's cache, and other processes on the card (MarkushGlyph,
+        DECIMER) then run out of memory. On CPU / MPS the batch is the faster choice and costs no extra memory.
         """
         device = self.device
         tokenizer = self.tokenizer['reaction']
@@ -128,6 +131,10 @@ class RxnScribe:
                 pred_seqs, pred_scores = self.model(images, max_len=tokenizer.max_len)
             for i, (seqs, scores) in enumerate(zip(pred_seqs, pred_scores)):
                 raw.append(tokenizer.sequence_to_data(seqs.tolist(), scores.tolist(), scale=refs[i]['scale']))
+        if not molscribe_batch_size or molscribe_batch_size <= 0:
+            return [postprocess_reactions(reactions, image=image, molscribe=self.molscribe if molscribe else None,
+                                          ocr=self.ocr_model if ocr else None)
+                    for reactions, image in zip(raw, input_images)]
         return postprocess_reactions_batch(
             raw, list(input_images),
             molscribe=self.molscribe if molscribe else None,
