@@ -279,11 +279,11 @@ def read_known_box(ocr, arr, min_conf=0.0, kind='crop', margin=KNOWN_BOX_MARGIN)
         pad = ((margin, margin), (margin, margin)) + ((0, 0),) * (arr.ndim - 2)
         arr = np.pad(arr, pad, constant_values=255)
     h, w = arr.shape[:2]
-    t0 = time.perf_counter()
+    t0, w0 = time.perf_counter(), _lock_waited()
     try:
         out = ocr.recognize(arr, horizontal_list=[[0, w, 0, h]], free_list=[])
     finally:
-        _count(kind, time.perf_counter() - t0)
+        _count(kind, _ocr_seconds(t0, w0))
     return [(0, 0, w - 2 * margin, h - 2 * margin, text) for _, text, conf in out if conf >= min_conf and text.strip()]
 
 
@@ -324,6 +324,17 @@ _stats = threading.local()
 
 def ocr_stats_reset():
     _stats.data = {}
+    _stats.lock_wait = 0.0
+
+
+def _lock_waited():
+    """Seconds this thread has waited for a CachedOCR lock since ocr_stats_reset() (subtracted from the OCR timings: they show OCR work)."""
+    return getattr(_stats, 'lock_wait', 0.0)
+
+
+def _ocr_seconds(t0, waited0):
+    """OCR time of a call started at perf_counter() t0, without the time it waited for the reader's lock."""
+    return time.perf_counter() - t0 - (_lock_waited() - waited0)
 
 
 def ocr_stats():
@@ -345,13 +356,28 @@ class CachedOCR:
     Wraps an easyocr.Reader for ONE image: identical OCR calls (same pixels, same arguments) are answered from memory.
     The label pass reads the same page / strip / label crop more than once when a crop is processed in several passes
     (its segments, its single structure, a reaction). Same answers as without the cache, only faster. Not shared between threads.
+
+    lock: a lock shared by all threads that use the same reader. It is held only while the reader itself runs, so another thread can
+    use the reader while this one does the label logic between its OCR calls. lock_wait: seconds this object waited for it.
     """
 
-    def __init__(self, ocr):
+    def __init__(self, ocr, lock=None):
         self._ocr = ocr
+        self._lock = lock
         self._cache = {}
         self.hits = 0
         self.misses = 0
+        self.lock_wait = 0.0
+
+    def _run(self, fn, arr, args, kwargs):
+        if self._lock is None:
+            return fn(arr, *args, **kwargs)
+        t = time.perf_counter()
+        with self._lock:
+            waited = time.perf_counter() - t
+            self.lock_wait += waited
+            _stats.lock_wait = _lock_waited() + waited
+            return fn(arr, *args, **kwargs)
 
     def readtext(self, arr, *args, **kwargs):
         a = np.ascontiguousarray(arr)
@@ -360,7 +386,7 @@ class CachedOCR:
             self.hits += 1
             return self._cache[key]
         self.misses += 1
-        self._cache[key] = out = self._ocr.readtext(arr, *args, **kwargs)
+        self._cache[key] = out = self._run(self._ocr.readtext, arr, args, kwargs)
         return out
 
     def recognize(self, arr, *args, **kwargs):
@@ -370,7 +396,7 @@ class CachedOCR:
             self.hits += 1
             return self._cache[key]
         self.misses += 1
-        self._cache[key] = out = self._ocr.recognize(arr, *args, **kwargs)
+        self._cache[key] = out = self._run(self._ocr.recognize, arr, args, kwargs)
         return out
 
     def __getattr__(self, name):                       # anything else (device, ...) goes to the reader
@@ -379,7 +405,7 @@ class CachedOCR:
 
 def _read(ocr, arr, min_conf, kind='crop', **readtext_kwargs):
     """-> [(x1, y1, x2, y2, text)] in the pixel coordinates of `arr`. readtext_kwargs: extra easyocr.readtext arguments (canvas_size)."""
-    t0 = time.perf_counter()
+    t0, w0 = time.perf_counter(), _lock_waited()
     try:
         if hasattr(ocr, 'readtext'):                   # easyocr.Reader
             words = []
@@ -391,7 +417,7 @@ def _read(ocr, arr, min_conf, kind='crop', **readtext_kwargs):
             return words
         return list(ocr(arr))
     finally:
-        _count(kind, time.perf_counter() - t0)
+        _count(kind, _ocr_seconds(t0, w0))
 
 
 def _page_words(ocr, rgb, min_conf=0.2, margin=40):
@@ -556,11 +582,11 @@ def _read_roman_glyph(ocr, rgb, box):
             crop = np.asarray(Image.fromarray(rgb[cy1:cy2, cx1:cx2]).resize(((cx2 - cx1) * 3, (cy2 - cy1) * 3), Image.LANCZOS))
             crop = np.pad(crop, ((20, 20), (20, 20), (0, 0)), constant_values=255)
             ch, cw = crop.shape[:2]
-            t0 = time.perf_counter()
+            t0, w0 = time.perf_counter(), _lock_waited()
             try:
                 out = ocr.recognize(crop, horizontal_list=[[0, cw, 0, ch]], free_list=[], allowlist='IVX()-')
             finally:
-                _count('reread', time.perf_counter() - t0)
+                _count('reread', _ocr_seconds(t0, w0))
             t = normalize(re.sub(r'\s+', '', ''.join(text for _, text, conf in out if conf >= 0.05)))
             if t and is_label(t) and _plausible_glyph(t):
                 return t

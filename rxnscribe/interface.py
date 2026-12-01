@@ -11,7 +11,7 @@ from .pix2seq import build_pix2seq_model
 from .tokenizer import get_tokenizer
 from .dataset import make_transforms
 from .label_fallback import add_missing_labels
-from .data import postprocess_reactions, postprocess_bboxes, postprocess_coref_results, ReactionImageData, ImageData, CorefImageData
+from .data import postprocess_reactions, postprocess_reactions_batch, postprocess_bboxes, postprocess_coref_results, ReactionImageData, ImageData, CorefImageData
 
 from molscribe import MolScribe
 from huggingface_hub import hf_hub_download
@@ -112,11 +112,14 @@ class RxnScribe:
         reader = easyocr.Reader(["en"], gpu=str(self.device).startswith("cuda"))   # CPU-only machines: no CUDA warning, no GPU attempt
         return reader
 
-    def predict_images(self, input_images: List, batch_size=16, molscribe=False, ocr=False):
-        # images: a list of PIL images
+    def predict_images(self, input_images: List, batch_size=16, molscribe=False, ocr=False, molscribe_batch_size=32):
+        """
+        images: a list of PIL images. The reaction model runs in batches of `batch_size`; then the molecules of ALL images are read by
+        MolScribe together, in batches of `molscribe_batch_size` (postprocess_reactions_batch: faster than one call per image, same SMILES).
+        """
         device = self.device
         tokenizer = self.tokenizer['reaction']
-        predictions = []
+        raw = []
         for idx in range(0, len(input_images), batch_size):
             batch_images = input_images[idx:idx+batch_size]
             images, refs = zip(*[self.transform(image) for image in batch_images])
@@ -124,15 +127,13 @@ class RxnScribe:
             with torch.no_grad():
                 pred_seqs, pred_scores = self.model(images, max_len=tokenizer.max_len)
             for i, (seqs, scores) in enumerate(zip(pred_seqs, pred_scores)):
-                reactions = tokenizer.sequence_to_data(seqs.tolist(), scores.tolist(), scale=refs[i]['scale'])
-                reactions = postprocess_reactions(
-                    reactions,
-                    image=batch_images[i],
-                    molscribe=self.molscribe if molscribe else None,
-                    ocr=self.ocr_model if ocr else None
-                )
-                predictions.append(reactions)
-        return predictions
+                raw.append(tokenizer.sequence_to_data(seqs.tolist(), scores.tolist(), scale=refs[i]['scale']))
+        return postprocess_reactions_batch(
+            raw, list(input_images),
+            molscribe=self.molscribe if molscribe else None,
+            ocr=self.ocr_model if ocr else None,
+            batch_size=molscribe_batch_size,
+        )
 
     def predict_image(self, image, **kwargs):
         predictions = self.predict_images([image], **kwargs)
