@@ -44,7 +44,7 @@ MOL, IDT = 1, 3
 # Version of the label logic in this file (OCR fallback, label grammar, clean-up). Recorded in OmniChem's export
 # (`pipeline.label_detection.label_fallback`). Raise it whenever the behaviour of this file changes. It is independent of the
 # RxnScribe package version on purpose: that one is part of OmniChem's results-cache key of reaction rows.
-LABEL_FALLBACK_VERSION = "0.0.5"      # 0.0.5: drug names / codes under a molecule (below); 0.0.4: Phase 2 rules; 0.0.3: Phase 1 label rules; 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
+LABEL_FALLBACK_VERSION = "0.0.6"      # 0.0.6: RapidOCR rule profile (EasyOCR results unchanged); 0.0.5: drug names / codes under a molecule (below); 0.0.4: Phase 2 rules; 0.0.3: Phase 1 label rules; 0.0.2: strips under unlabelled molecules are read at 2x (was 3x), see STRIP_SCALE
 
 # Rules added after 0.0.2 (label quality, "Phase 1"): (IA)/(III-1A)/4a-b labels, RO1-RO9 = R-groups, yields cut from labels ('6a-b 9 95-97%'),
 # empty label boxes dropped (a lone 'I' is first read with the recognizer alone), numbered series repaired (CPS -> CP5, never to a label already
@@ -318,6 +318,107 @@ set_page_canvas(os.getenv("LABEL_PAGE_CANVAS", "off"))
 set_strip_scale(os.getenv("LABEL_STRIP_SCALE", "2"))
 
 
+# ---- rule profile per OCR engine ------------------------------------------------------------------------------------------------------
+# The rules of this file were tuned on EasyOCR's mistakes. RapidOCR (PP-OCR, rxnscribe/ocr_engines.py) makes other ones, so a few rules
+# differ for it (see RAPID below). The profile follows the reader that is passed in (its `ocr_engine` attribute; wrappers such as
+# CachedOCR pass it through): EasyOCR results are unchanged. set_ocr_rules('easyocr' | 'rapidocr') forces one (A/B tests).
+_RULES_OVERRIDE = None
+
+
+def set_ocr_rules(engine):
+    """None / 'auto' -> the profile of the reader passed in; 'easyocr' / 'rapidocr' -> that profile for every reader."""
+    global _RULES_OVERRIDE
+    engine = None if engine in (None, '', 'auto') else str(engine).strip().lower()
+    if engine not in (None, 'easyocr', 'rapidocr'):
+        raise ValueError(f"OCR rules {engine!r}: expected auto, easyocr or rapidocr")
+    _RULES_OVERRIDE = engine
+
+
+def ocr_engine_of(ocr):
+    """'rapidocr' or 'easyocr': the rule profile for this reader."""
+    if _RULES_OVERRIDE:
+        return _RULES_OVERRIDE
+    return getattr(ocr, 'ocr_engine', None) or 'easyocr' if ocr is not None else 'easyocr'
+
+
+def _rapid(ocr):
+    return ocr_engine_of(ocr) == 'rapidocr'
+
+
+# RapidOCR profile (tuned on notebooks/Coref ground truth, run_8):
+# - confidence: PP-OCR's recognizer always returns a text, also for a bond end or a speck, with a low score (0.15-0.45), and reads
+#   atom / numbering text at 0.5-0.75; real captions score 0.85-1.0. Its minimum confidence per kind of read is therefore higher than
+#   EasyOCR's (whose defaults are the `min_conf` arguments below). LABEL_RAPID_MIN_CONF="page=0.7,strip=0.7" overrides single values.
+# - junk it produces that EasyOCR does not: punctuation only ('.', ')'), chlorine read as 'CI', iodine isotopes read with a 1 ('1231' =
+#   123I), aryl placeholders (Ar5, Ar15: substituents, never compound labels).
+# - Roman numerals in parentheses read with ones ('(1)', '(11)', '(1I1)'): repaired per image (see _fix_roman_ones).
+RAPID_MIN_CONF = {'page': 0.7, 'strip': 0.8, 'reread': 0.6, 'repair': 0.5, 'glyph': 0.5}   # run_8 sweep: F1 0.842 -> 0.917
+_RAPID_JUNK_RE = re.compile(r'^(?:C[Il1|]|(?:123|124|125|131)[Il1|]|Ar\d{0,3}[a-z]?)$')
+
+
+def set_rapid_min_conf(spec):
+    """'page=0.7,strip=0.6' -> RAPID_MIN_CONF updated for those kinds."""
+    for part in filter(None, (p.strip() for p in str(spec or '').split(','))):
+        kind, _, value = part.partition('=')
+        if kind.strip() not in RAPID_MIN_CONF:
+            raise ValueError(f"LABEL_RAPID_MIN_CONF: unknown kind {kind!r} (expected {', '.join(RAPID_MIN_CONF)})")
+        RAPID_MIN_CONF[kind.strip()] = float(value)
+
+
+set_rapid_min_conf(os.getenv("LABEL_RAPID_MIN_CONF", ""))
+
+
+def _min_conf(ocr, kind, default):
+    """The minimum OCR confidence of a read of this kind: the caller's default for EasyOCR, RAPID_MIN_CONF for RapidOCR."""
+    return max(default, RAPID_MIN_CONF.get(kind, default)) if _rapid(ocr) else default
+
+
+def _engine_junk(ocr, text):
+    """Junk that only RapidOCR produces (see above); always False for EasyOCR."""
+    if not _rapid(ocr):
+        return False
+    t = normalize(text)
+    return not re.search(r'[0-9A-Za-z]', t) or bool(_RAPID_JUNK_RE.match(t))
+
+
+def _engine_fix(ocr, text):
+    """RapidOCR's slips in R-group captions: a subscript 3 read as s ('CHs' -> 'CH3'), chlorine read with a one ('(R = C1)' -> 'Cl')."""
+    if not _rapid(ocr) or not text:
+        return text
+    t = re.sub(r'(?<=CH)s(?=[\s)_,]|$)', '3', text)
+    if re.match(r'^\(R\s*=', t):
+        t = re.sub(r'(?<=[=\s(-])C1(?=[\s)_,]|$)', 'Cl', t)
+    return t
+
+
+_ROMAN_ONES_RE = re.compile(r'^\(([1Il|]{1,4}|[1il|]{1,4})\)([\'"]*)$')
+
+
+def _fix_roman_ones(bboxes):
+    """RapidOCR reads the I of a serif Roman numeral as 1: '(1)', '(11)', '(1I1)'. On one image, such labels are Roman numerals when one of
+    them already has an I (or l, |), or when there are at least two of them and no other number in parentheses ('(1)' and '(11)' without
+    '(2)'...'(10)' is a Roman series). Returns the number of labels changed."""
+    items = [(i, _ROMAN_ONES_RE.match(b['text'][0])) for i, b in enumerate(bboxes)
+             if b['category_id'] == IDT and b.get('text') and len(b['text']) == 1]
+    items = [(i, m) for i, m in items if m]
+    if not items:
+        return 0
+    others = [b for b in bboxes if b['category_id'] == IDT and b.get('text') and re.fullmatch(r'\(\d{1,3}[a-z]?\)', ' '.join(b['text']))
+              and not _ROMAN_ONES_RE.match(' '.join(b['text']))]
+    roman = any(re.search(r'[Iil|]', m.group(1)) for _, m in items) or (len(items) >= 2 and not others)
+    if not roman:
+        return 0
+    n = 0
+    for i, m in items:
+        one = 'i' if 'i' in m.group(1) else 'I'                 # '(i1i)' -> '(iii)', '(1I1)' -> '(III)'
+        new = '(' + one * len(m.group(1)) + ')' + m.group(2)
+        if new != bboxes[i]['text'][0]:
+            bboxes[i]['text'] = [new]
+            bboxes[i]['roman_fixed'] = True
+            n += 1
+    return n
+
+
 # ---- timing of the OCR calls, per kind (page | strip | reread | repair | crop), for the current thread -------------------------------
 _stats = threading.local()
 
@@ -424,6 +525,7 @@ def _page_words(ocr, rgb, min_conf=0.2, margin=40):
     """-> list of (x1, y1, x2, y2, text) in original-image pixels.
     A white margin is added first: captions touching the scan edge are otherwise missed."""
     padded = np.pad(rgb, ((margin, margin), (margin, margin), (0, 0)), constant_values=255)
+    min_conf = _min_conf(ocr, 'page', min_conf)
     return [(x1 - margin, y1 - margin, x2 - margin, y2 - margin, t)
             for x1, y1, x2, y2, t in _read(ocr, padded, min_conf, 'page', **({'canvas_size': PAGE_CANVAS} if PAGE_CANVAS else {}))]
 
@@ -437,6 +539,7 @@ def _crop_words(ocr, rgb, box, scale=3, margin=60, min_conf=0.5, kind='crop', kn
     x1, y1, x2, y2 = (int(round(v)) for v in (max(box[0], 0), max(box[1], 0), min(box[2], W), min(box[3], H)))
     if x2 - x1 < 4 or y2 - y1 < 4:
         return []
+    min_conf = _min_conf(ocr, kind, min_conf)
     crop = Image.fromarray(rgb[y1:y2, x1:x2]).resize(((x2 - x1) * scale, (y2 - y1) * scale), Image.LANCZOS)
     if known and known_boxes_enabled(ocr, kind) and not readtext_kwargs:
         return [(x1, y1, x2, y2, t) for _, _, _, _, t in read_known_box(ocr, np.asarray(crop), min_conf, kind)]
@@ -587,12 +690,12 @@ def _read_roman_glyph(ocr, rgb, box):
                 out = ocr.recognize(crop, horizontal_list=[[0, cw, 0, ch]], free_list=[], allowlist='IVX()-')
             finally:
                 _count('reread', _ocr_seconds(t0, w0))
-            t = normalize(re.sub(r'\s+', '', ''.join(text for _, text, conf in out if conf >= 0.05)))
+            t = normalize(re.sub(r'\s+', '', ''.join(text for _, text, conf in out if conf >= _min_conf(ocr, 'glyph', 0.05))))
             if t and is_label(t) and _plausible_glyph(t):
                 return t
     for pad, scale in ((0.4, 4), (0.8, 3)):
-        words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h), scale=scale, min_conf=0.05,
-                            kind='reread', allowlist='IVX()-')
+        words = _crop_words(ocr, rgb, (x1 - pad * w, y1 - pad * h, x2 + pad * w, y2 + pad * h), scale=scale,
+                            min_conf=_min_conf(ocr, 'glyph', 0.05), kind='reread', allowlist='IVX()-')
         t = normalize(re.sub(r'\s+', '', _line_text(words)))
         if t and is_label(t) and _plausible_glyph(t):
             return t
@@ -620,9 +723,12 @@ def clean_model_labels(bboxes, corefs, rgb, ocr, reread=True):
     paired = {t_ for _, t_ in corefs}
     for i in idt:
         b = bboxes[i]
-        t = strip_annotations(fix_text(normalize(text(b)), letter_page))
+        t = _engine_fix(ocr, strip_annotations(fix_text(normalize(text(b)), letter_page)))
+        if t and _engine_junk(ocr, t):
+            t = ''                                            # RapidOCR: '.', 'CI' ... from a box without a label
         if reread and ocr is not None and _quality(t, letter_page) < 4:
             new = _reread(ocr, rgb, px(b), letter_page)
+            new = '' if new and _engine_junk(ocr, new) else new
             lost = sum(t.count(c) - new.count(c) for c in '.-') > 0     # a re-read must not drop a dot or hyphen
             if _quality(new, letter_page) > _quality(t, letter_page) and not (t and lost):
                 t = new
@@ -876,6 +982,8 @@ def add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, re
                     b['text'] = [new]
                     b['punct_fixed'] = True
         apply_page_dot_style(out['bboxes'])
+    if _rapid(ocr):
+        _fix_roman_ones(out['bboxes'])
     if series and PHASE1:
         fix_series(out['bboxes'], np.asarray(image.convert('RGB')), ocr)
     return out
@@ -958,6 +1066,8 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
     cands, weak = [], []
     for x1, y1, x2, y2, t in words:
         if inside_existing(x1, y1, x2, y2) or inside_molecule(x1, y1, x2, y2) or in_text(x1, y1, x2, y2) or too_small(y1, y2, t):
+            continue
+        if _engine_junk(ocr, t):
             continue
         if is_label(t):
             cands.append((fix_text(normalize(t)), (x1, y1, x2, y2)))
@@ -1049,7 +1159,7 @@ def _add_missing_labels(predictions, image, ocr, max_below=0.6, x_margin=0.15, r
     strip_words = [_crop_words(ocr, rgb, strip, scale=STRIP_SCALE, kind='strip') for strip in strips]
     for words in strip_words:
         for x1, y1, x2, y2, t in words:
-            if not is_label(t) or inside_existing(x1, y1, x2, y2) or too_small(y1, y2, t):
+            if not is_label(t) or inside_existing(x1, y1, x2, y2) or too_small(y1, y2, t) or _engine_junk(ocr, t):
                 continue
             if PHASE2 and SHORT_ALNUM_RE.match(normalize(t)) and not trusted_alnum(t):
                 continue

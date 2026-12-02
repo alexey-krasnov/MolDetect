@@ -286,8 +286,9 @@ class MolDetect:
         return model
 
     def get_ocr_model(self):
-        reader = easyocr.Reader(["en"], gpu=str(self.device).startswith("cuda"))   # CPU-only machines: no CUDA warning, no GPU attempt
-        return reader
+        """The label OCR: EasyOCR, or RapidOCR with LABEL_OCR_ENGINE=rapidocr (see rxnscribe/ocr_engines.py)."""
+        from .ocr_engines import make_ocr_reader
+        return make_ocr_reader(device=self.device)
     
     def predict_images(self, input_images: List, batch_size = 16, molscribe = False, coref = False, ocr = False, label_fallback = False):
         device = self.device
